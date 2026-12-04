@@ -113,7 +113,7 @@ python [/path/to/Quantify_Transcripts.py] -i [/path/to/input/BAM/file] \
     -o [/path/to/transcript/counts/file]
 ```
 
-The `Quantify_Transcripts.py` command is expected to use about 3.5GB of memory and take about 16 hours.
+The `Quantify_Transcripts.py` command is expected to use about 3.5GB of memory and take about 16 hours with a single thread.
 
 **Step 6 (OPTIONAL):** Use `Filter_Detected_Transcripts.py` to filter the set of transcripts in `/path/to/output.transcripts.updated.gtf.gz` for those detected in at least one of your input samples. This script is found in the `scripts` folder. 
 
@@ -126,3 +126,4 @@ python [/path/to/Filter_Detected_Transcripts.py] -i [/path/to/input/GTF/file] \
   -o [/path/to/output/GTF/file]
 ```
 
+The `Filter_Detected_Transcripts.py` command is expected to use about 2GB of memory and take about 2 minutes

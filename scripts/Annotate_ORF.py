@@ -191,6 +191,12 @@ def getCanonProteinSeq(annoDF, genome):
     cdsCanon['protein_seq'] = cdsCanon.apply(lambda x: getProteinSeq(x, genome), axis = 1)
     return dict(zip(cdsCanon['geneID'], cdsCanon['protein_seq']))
 
+# In Biopython v1.78, the alignment string format had no column limit.
+# Biopython v1.80 changed the format to split long strings over more lines.
+# In later versions (v1.81?) .counts().identities can be used instead of parsing the string.
+def GetMatchCountFromAlignment(alignment):
+    return format(alignment).count('|')
+
 def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
     '''
     This is a function that will retrieve the longest open reading frame for a given transcript
@@ -267,11 +273,10 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
     # Transform candidates into a dataframe and filter for ORFs that are at least 30 amino acids long
     currDF = pd.DataFrame(candidates, columns=[0, 1, 2, 3, 4])
     currDF = currDF[currDF[2] >= 30]
-
     if currDF.shape[0] > 0:
         # Compute percentage identity between ORFs in currDF and the canonical ORF and flag ORFs with at least 60% identity
         if transcript['geneID'] in canonProteinSeq:
-            currDF[5] = currDF.apply(lambda x: format(aligner.align(canonProteinSeq[transcript['geneID']], x[4])[0]).split('\n')[1].count('|')/len(x[4]) >= 0.6, axis = 1)
+            currDF[5] = currDF.apply(lambda x: GetMatchCountFromAlignment(aligner.align(canonProteinSeq[transcript['geneID']], x[4])[0])/len(x[4]) >= 0.6, axis = 1)
         else:
             currDF[5] = False
         

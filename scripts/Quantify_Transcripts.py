@@ -56,7 +56,7 @@ def GetExons(read):
     '''
     This is a function that retrieves exon-level coordinates for a given read alignment
     '''
-    blocks = re.findall('(\d+)(\D+)', read.cigarstring)
+    blocks = re.findall(r'(\d+)(\D+)', read.cigarstring)
     cumlen = np.cumsum([0] + [int(item[0]) if item[1] in {'M', 'D', 'N'} else 0 for item in blocks][:-1])
     introns = sorted([(cumlen[i] + int(read.reference_start) + 1, cumlen[i+1] + int(read.reference_start)) 
         for i in range(len(blocks)) if blocks[i][1] == 'N'])

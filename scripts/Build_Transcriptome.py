@@ -28,7 +28,6 @@ Note: This script is intended for analyzing human transcriptomes!
 # =====================================================================================================================
 
 # Load required packages
-from collections import Counter
 from datetime import datetime
 import argparse, csv
 import networkx as nx
@@ -67,6 +66,11 @@ def PerfectSublist(list1, list2):
                 return True
     
     return False
+
+# pandas 2.3.3 gave a warning when using: series.map(mapping).fillna(default)
+# MapWithDefault avoids the warning
+def MapWithDefault(series, mapping, default):
+    return series.map(lambda x: mapping.get(x, default))
 
 # =====================================================================================================================
 #                                                    MAIN FUNCTIONS
@@ -258,6 +262,26 @@ def RemoveSubsetTranscripts(updated_group):
     
     return updated_group[~updated_group['transcript_id'].isin(blacklist)]
 
+def AssignGene(candidate_genes, num_anno_sites):
+    prev_gene = None
+    count = 0
+    sorted_matches = sorted(candidate_genes)
+    for gene in sorted_matches:
+        if gene == prev_gene:
+            count += 1
+            continue
+
+        if (prev_gene is not None) and (count == num_anno_sites):
+            return prev_gene
+
+        prev_gene = gene
+        count = 1
+
+    if (prev_gene is not None) and (count == num_anno_sites):
+        return prev_gene
+
+    return '.'
+
 def FilterTranscripts(group, genomeFasta, reftssbed, polyabed, filter_junctions = True, recover_transcripts = True):
     '''
     This is a function that filters group for high-confidence transcripts
@@ -349,7 +373,8 @@ def FilterTranscripts(group, genomeFasta, reftssbed, polyabed, filter_junctions 
                 bad_introns.append([])
 
             # Determine optimal gene assignment for transcript
-            gene_assignment.append(next(iter([k for k, v in dict(Counter(candidate_genes)).items() if v == num_anno_sites]), '.'))
+            assigned_gene = AssignGene(candidate_genes, num_anno_sites)
+            gene_assignment.append(assigned_gene)
 
     updated_group['bad_introns'], updated_group['gene_assignment'] = bad_introns, gene_assignment
 
@@ -498,9 +523,9 @@ def main():
     inDF = inDF.groupby(['gene_id', 'transcript_id', 0, 6])[[3, 4]].agg(lambda x: sorted(list(x))).reset_index()
     inDF['transcript_chain'] = inDF.agg(lambda x: [site for item in zip(x[3], x[4]) for site in item], axis = 1) 
     inDF = inDF.drop([3, 4], axis = 1)
-    inDF['gencode_id'] = inDF['transcript_id'].map(trackDict).fillna('.')
-    inDF['gencode_canonical'] = inDF['gencode_id'].map(canonicalTx).fillna(False)
-    inDF['gencode_basic'] = inDF['gencode_id'].map(basicTx).fillna(False)
+    inDF['gencode_id'] = MapWithDefault(inDF['transcript_id'], trackDict, '.')
+    inDF['gencode_canonical'] = MapWithDefault(inDF['gencode_id'], canonicalTx, False)
+    inDF['gencode_basic'] = MapWithDefault(inDF['gencode_id'], basicTx, False)
 
     if not merge_reference:
         # Remove transcripts from inDF that weren't actually discovered
