@@ -25,7 +25,8 @@ We will use the following approach to identify open reading frames (at least 30 
 # =====================================================================================================================
 
 # Load required packages
-import argparse, re, csv
+import argparse, csv
+import ctypes
 from Bio import Align
 from datetime import datetime
 import numpy as np
@@ -50,16 +51,80 @@ translateDict = {'TTT': 'F', 'TTC': 'F', 'TTA': 'L', 'TTG': 'L', 'TCT': 'S', 'TC
     'GCC': 'A', 'GCA': 'A', 'GCG': 'A', 'GAT': 'D', 'GAC': 'D', 'GAA': 'E', 'GAG': 'E', 'GGT': 'G', 'GGC': 'G',
     'GGA': 'G', 'GGG': 'G'}
 
-# Initialize a PairwiseAligner (following what BLASTP uses)
-aligner = Align.PairwiseAligner()
-aligner.substitution_matrix = Align.substitution_matrices.load('BLOSUM62')
-aligner.open_gap_score = -11
-aligner.extend_gap_score = -1
-aligner.mode = 'local'
-
 # =====================================================================================================================
 #                                                   HELPER FUNCTIONS
 # =====================================================================================================================
+
+
+class Aligner:
+    def __init__(self, parasail_so_path):
+        self.parasail_so_path = parasail_so_path
+        self.parasail = None
+        self.parasail_matrix = None
+        self.parasail_gap_open = 11
+        self.parasail_gap_extend = 1
+        self.bio_aligner = None
+
+        parasail_ok = self.initializeParasail()
+        if parasail_ok:
+            self.getMatchCount = self.getMatchCountParasail
+        else:
+            self.initializeBio()
+            self.getMatchCount = self.getMatchCountBio
+
+    def initializeBio(self):
+        # Initialize a PairwiseAligner (following what BLASTP uses)
+        aligner = Align.PairwiseAligner()
+        aligner.substitution_matrix = Align.substitution_matrices.load('BLOSUM62')
+        aligner.open_gap_score = -11
+        aligner.extend_gap_score = -1
+        aligner.mode = 'local'
+        self.bio_aligner = aligner
+
+    # In Biopython v1.78, the alignment string format had no column limit.
+    # Biopython v1.80 changed the format to split long strings over more lines.
+    # In later versions (v1.81?) .counts().identities can be used instead of parsing the string.
+    def getMatchCountBio(self, seq_a, seq_b):
+        results = self.bio_aligner.align(seq_a, seq_b)
+        alignment = results[0]
+        return format(alignment).count('|')
+
+    def initializeParasail(self):
+        if not self.parasail_so_path:
+            return False
+
+        try:
+            parasail = ctypes.cdll.LoadLibrary(self.parasail_so_path)
+        except OSError:
+            return False
+
+        parasail.parasail_matrix_lookup.argtypes = [ctypes.c_char_p]
+        parasail.parasail_matrix_lookup.restype = ctypes.c_void_p
+
+        parasail.parasail_sw_stats_striped_32.argtypes = [
+            ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        parasail.parasail_sw_stats_striped_32.restype = ctypes.c_void_p
+
+        parasail.parasail_result_get_matches.argtypes = [ctypes.c_void_p]
+        parasail.parasail_result_get_matches.restype = ctypes.c_int
+
+        matrix = parasail.parasail_matrix_lookup(b'blosum62')
+
+        self.parasail = parasail
+        self.parasail_matrix = matrix
+        return True
+
+    def getMatchCountParasail(self, seq_a, seq_b):
+        bytes_a = seq_a.encode()
+        bytes_b = seq_b.encode()
+        result = self.parasail.parasail_sw_stats_striped_32(
+            bytes_a, len(bytes_a), bytes_b, len(bytes_b),
+            self.parasail_gap_open, self.parasail_gap_extend,
+            self.parasail_matrix)
+        matches = self.parasail.parasail_result_get_matches(result)
+        return matches
+
 
 def outlog(myString):
     '''
@@ -191,13 +256,7 @@ def getCanonProteinSeq(annoDF, genome):
     cdsCanon['protein_seq'] = cdsCanon.apply(lambda x: getProteinSeq(x, genome), axis = 1)
     return dict(zip(cdsCanon['geneID'], cdsCanon['protein_seq']))
 
-# In Biopython v1.78, the alignment string format had no column limit.
-# Biopython v1.80 changed the format to split long strings over more lines.
-# In later versions (v1.81?) .counts().identities can be used instead of parsing the string.
-def GetMatchCountFromAlignment(alignment):
-    return format(alignment).count('|')
-
-def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
+def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome, aligner):
     '''
     This is a function that will retrieve the longest open reading frame for a given transcript
     starting from any ATG in the transcript sequence (with priority placed on annotated start codons)
@@ -276,7 +335,7 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
     if currDF.shape[0] > 0:
         # Compute percentage identity between ORFs in currDF and the canonical ORF and flag ORFs with at least 60% identity
         if transcript['geneID'] in canonProteinSeq:
-            currDF[5] = currDF.apply(lambda x: GetMatchCountFromAlignment(aligner.align(canonProteinSeq[transcript['geneID']], x[4])[0])/len(x[4]) >= 0.6, axis = 1)
+            currDF[5] = currDF.apply(lambda x: aligner.getMatchCount(canonProteinSeq[transcript['geneID']], x[4])/len(x[4]) >= 0.6, axis = 1)
         else:
             currDF[5] = False
         
@@ -431,7 +490,7 @@ def injectCDS(transcript, breakpoints):
 
     return outDF
 
-def predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome):
+def predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome, aligner):
     '''
     This is a function to update inDF with ORF annotations for each input transcript (where applicable)
     '''
@@ -476,7 +535,7 @@ def predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome):
     appendItems = []
     for idx, transcript in txDF.iterrows():
         # Try translating from any ATG in the transcript sequence but prioritize those that are annotated
-        anyRes = getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome)
+        anyRes = getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome, aligner)
         if anyRes is not None:
             appendItems += injectCDS(transcript, anyRes).values.tolist()
 
@@ -502,10 +561,15 @@ def main():
         help = 'path to FASTA file containing reference genome sequence')
     parser.add_argument('-o', metavar = '/path/to/output/GTF', required = True,
         help = 'path to output GTF')
+    parser.add_argument('-p', metavar = '/path/to/libparasail.so',
+        help = 'path to the parasail library')
 
     # Parse command-line arguments
     args = parser.parse_args()
     infile, anno, reference, outfile = args.i, args.a, args.f, args.o
+    parasail_so_path = args.p
+
+    aligner = Aligner(parasail_so_path)
 
     # Read in infile and anno as Pandas dataframes
     inDF = pd.read_csv(infile, sep = '\t', header = None, comment = '#')
@@ -523,7 +587,7 @@ def main():
 
     # Predict open reading frames for each transcript in inDF
     outlog('Annotating ORFs for input transcripts...')
-    orfDF = predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome)
+    orfDF = predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome, aligner)
 
     # Write orfDF to outfile
     outlog('Writing updated transcript annotations to output file...')
