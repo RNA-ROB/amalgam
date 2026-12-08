@@ -30,9 +30,21 @@ Note: This script is intended for analyzing human transcriptomes!
 # Load required packages
 from datetime import datetime
 import argparse, csv
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from multiprocessing import get_context
+
 import networkx as nx
 import pandas as pd
 import pysam, tabix
+
+workerGenomeFasta = None
+workerReftssbed = None
+workerPolyabed = None
+def initWorker(genome, reftss, refine_tss, polyasite, refine_polya):
+    global workerGenomeFasta, workerReftssbed, workerPolyabed
+    workerGenomeFasta = pysam.FastaFile(genome)
+    workerReftssbed = tabix.open(reftss) if refine_tss else None
+    workerPolyabed = tabix.open(polyasite) if refine_polya else None
 
 # =====================================================================================================================
 #                                                   HELPER FUNCTIONS
@@ -459,6 +471,18 @@ def FilterTranscripts(group, genomeFasta, reftssbed, polyabed, filter_junctions 
 
     return outlines
 
+def FilterTranscriptsWorker(geneID, group, filter_junctions, recover_transcripts):
+    if not any(group['gencode_basic'].values):
+        return None
+
+    lines = FilterTranscripts(group, workerGenomeFasta, workerReftssbed, workerPolyabed,
+                              filter_junctions=filter_junctions,
+                              recover_transcripts=recover_transcripts)
+    return {
+        'geneID': geneID,
+        'lines': lines,
+    }
+
 def main():
     message = 'Constructs a high-confidence transcriptome from a merged collection of putative transcripts' 
     parser = argparse.ArgumentParser(description = message)
@@ -484,10 +508,13 @@ def main():
         help = 'disable filtering of splice junctions')
     parser.add_argument('--disable_transcript_recovery', action = 'store_true',
         help = 'disable recovery of novel transcript isoforms')
+    parser.add_argument('-t', metavar = 'INT', type = int, default = 1,
+        help = 'number of parallel worker processes to use (default: 1)')
     
     # Parse command-line arguments
     args = parser.parse_args()
     inprefix, gencode, genome, reftss, polyasite, outfile = args.i, args.g, args.f, args.x, args.y, args.o
+    threads = args.t
 
     # Determine which optional procedures to perform
     refine_tss = args.x is not None
@@ -539,17 +566,52 @@ def main():
 
     # Iterate over rows of inDF
     groupDF, ctr, output = inDF.groupby('gene_id'), 0, []
-    for gene_id, group in groupDF:
-        ctr += 1
+    if threads == 1:
+        for gene_id, group in groupDF:
+            ctr += 1
 
-        # Confirm that there exists at least one basic transcript in the group
-        if any(group['gencode_basic'].values):
-            # Filter group for high-confidence transcripts
-            output += FilterTranscripts(group, genomeFasta, reftssbed, polyabed, 
-                filter_junctions = filter_junctions, recover_transcripts = recover_transcripts)
-        
-        if ctr % 10 == 0:
-            outlog('Done processing ' + str(ctr) + ' transcript bundles...')
+            # Confirm that there exists at least one basic transcript in the group
+            if any(group['gencode_basic'].values):
+                # Filter group for high-confidence transcripts
+                output += FilterTranscripts(group, genomeFasta, reftssbed, polyabed,
+                    filter_junctions = filter_junctions, recover_transcripts = recover_transcripts)
+
+            if ctr % 10 == 0:
+                outlog('Done processing ' + str(ctr) + ' transcript bundles...')
+    else:
+        max_workers = min(threads, len(groupDF))
+        mp_context = get_context('spawn')
+        geneOrder = list()
+        linesByGene = dict()
+        with ProcessPoolExecutor(
+                max_workers=max_workers,
+                mp_context=mp_context,
+                initializer=initWorker,
+                initargs=(genome, reftss, refine_tss, polyasite, refine_polya)) as executor:
+            futures = list()
+            for gene_id, group in groupDF:
+                geneOrder.append(gene_id)
+                future = executor.submit(FilterTranscriptsWorker, gene_id, group,
+                                         filter_junctions, recover_transcripts)
+                futures.append(future)
+
+            completedIter = as_completed(futures)
+            futures = list()
+            for future in completedIter:
+                ctr += 1
+                if ctr % 10 == 0:
+                    outlog('Done processing ' + str(ctr) + ' transcript bundles...')
+
+                geneResult = future.result()
+                if geneResult:
+                    geneID = geneResult['geneID']
+                    geneLines = geneResult['lines']
+                    linesByGene[geneID] = geneLines
+
+        for geneID in geneOrder:
+            geneLines = linesByGene.get(geneID)
+            if geneLines:
+                output.extend(geneLines)
     
     # Save output to outfile
     pd.DataFrame(output).to_csv(outfile, sep = '\t', index = False, header = False, quoting = csv.QUOTE_NONE)
