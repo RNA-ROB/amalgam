@@ -27,9 +27,12 @@ We will use the following approach to identify open reading frames (at least 30 
 # Load required packages
 import argparse, csv
 import bisect
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import ctypes
-from Bio import Align
 from datetime import datetime
+from multiprocessing import get_context
+
+from Bio import Align
 import numpy as np
 import pandas as pd
 import pysam
@@ -51,6 +54,13 @@ translateDict = {'TTT': 'F', 'TTC': 'F', 'TTA': 'L', 'TTG': 'L', 'TCT': 'S', 'TC
     'AGT': 'S', 'AGC': 'S', 'AGA': 'R', 'AGG': 'R', 'GTT': 'V', 'GTC': 'V', 'GTA': 'V', 'GTG': 'V', 'GCT': 'A',
     'GCC': 'A', 'GCA': 'A', 'GCG': 'A', 'GAT': 'D', 'GAC': 'D', 'GAA': 'E', 'GAG': 'E', 'GGT': 'G', 'GGC': 'G',
     'GGA': 'G', 'GGG': 'G'}
+
+workerGenome = None
+workerAligner = None
+def initWorker(reference, parasail_so_path):
+    global workerGenome, workerAligner
+    workerGenome = pysam.FastaFile(reference)
+    workerAligner = Aligner(parasail_so_path)
 
 # =====================================================================================================================
 #                                                   HELPER FUNCTIONS
@@ -254,8 +264,17 @@ def getAnnoStartCodon(annoDF):
     # Identify the genomic start coordinate of each start codon with respect to transcript strand
     annoStartCodon['startCoord'] = annoStartCodon.apply(lambda x: x['startCodonStart'] if x['strand'] == '+' else x['startCodonEnd'], axis = 1)
     annoStartCodon = annoStartCodon.groupby(['geneID', 'chrom', 'startCoord'])['basic'].agg(any).reset_index()
-   
-    return dict(zip(annoStartCodon['geneID'] + '_' + annoStartCodon['chrom'] + '_' + annoStartCodon['startCoord'].astype(str), annoStartCodon['basic']))
+
+    annoStartCodonsByGeneChr = dict()
+    for row in annoStartCodon.itertuples():
+        key = (row.geneID, row.chrom)
+        byStart = annoStartCodonsByGeneChr.get(key)
+        if not byStart:
+            annoStartCodonsByGeneChr[key] = {row.startCoord: row.basic}
+        else:
+            byStart[row.startCoord] = row.basic
+
+    return annoStartCodonsByGeneChr
 
 def getCanonProteinSeq(annoDF, genome):
     '''
@@ -275,7 +294,7 @@ def getCanonProteinSeq(annoDF, genome):
     cdsCanon['protein_seq'] = cdsCanon.apply(lambda x: getProteinSeq(x, genome), axis = 1)
     return dict(zip(cdsCanon['geneID'], cdsCanon['protein_seq']))
 
-def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome, aligner, coordOffsets):
+def getLongestORF(transcript, annoCodons, canonProteinSeqGene, genome, aligner, coordOffsets):
     '''
     This is a function that will retrieve the longest open reading frame for a given transcript
     starting from any ATG in the transcript sequence (with priority placed on annotated start codons)
@@ -296,8 +315,7 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome, aligner, 
         myIdx = [(i, l) for i, l in enumerate(frameSeq) if l in {'M', '*'}]
 
         # Flag which M's in myIdx are annotated or not
-        myIdx = [(tup[0], tup[1], transcript['geneID'] + '_' + transcript['chrom'] + '_' + str(tx2GenomeCoord(tup[0]*3 + shift, coordOffsets))
-            in annoStartCodon) if tup[1] == 'M' else (tup[0], tup[1], False) for tup in myIdx]
+        myIdx = [(tup[0], tup[1], tx2GenomeCoord(tup[0]*3 + shift, coordOffsets) in annoCodons) if tup[1] == 'M' else (tup[0], tup[1], False) for tup in myIdx]
         myIdxAnno = [tup for tup in myIdx if (tup[2] == True) or (tup[1] == '*')]
         myIdxOther = [tup for tup in myIdx if tup[2] == False]
 
@@ -353,15 +371,15 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome, aligner, 
     currDF = currDF[currDF[2] >= 30]
     if currDF.shape[0] > 0:
         # Compute percentage identity between ORFs in currDF and the canonical ORF and flag ORFs with at least 60% identity
-        if transcript['geneID'] in canonProteinSeq:
-            currDF[5] = currDF.apply(lambda x: aligner.getMatchCount(canonProteinSeq[transcript['geneID']], x[4])/len(x[4]) >= 0.6, axis = 1)
+        if canonProteinSeqGene:
+            currDF[5] = currDF.apply(lambda x: aligner.getMatchCount(canonProteinSeqGene, x[4])/len(x[4]) >= 0.6, axis = 1)
         else:
             currDF[5] = False
         
         if any(currDF[3]):
             # Add sixth column indicating whether the start codon is derived from a basic transcript
             currDF = currDF[currDF[3]].copy()
-            currDF[6] = [annoStartCodon[item] for item in transcript['geneID'] + '_' + transcript['chrom'] + '_' + currDF[0].astype(str)]
+            currDF[6] = [annoCodons[item] for item in currDF[0]]
             return tuple(currDF.sort_values(by = [6, 2], ascending = False).iloc[0, 0:2])
         else:
             if any(currDF[5]):
@@ -509,7 +527,20 @@ def injectCDS(transcript, breakpoints, coordOffsets):
 
     return outDF
 
-def predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome, aligner):
+def annotateTranscript(transcript, annoCodons, canonProteinSeqGene, genome, aligner):
+    coordOffsets = computeCoordOffsets(transcript['exonCoord'], transcript['strand'])
+    # Try translating from any ATG in the transcript sequence but prioritize those that are annotated
+    anyRes = getLongestORF(transcript, annoCodons, canonProteinSeqGene, genome, aligner, coordOffsets)
+    if anyRes is None:
+        return list()
+
+    cdsDF = injectCDS(transcript, anyRes, coordOffsets)
+    return cdsDF.values.tolist()
+
+def annotateTranscriptWorker(transcript, annoCodons, canonProteinSeqGene):
+    return annotateTranscript(transcript, annoCodons, canonProteinSeqGene, workerGenome, workerAligner)
+
+def predictORF(inDF, annoStartCodonsByGeneChr, canonProteinSeq, genome, aligner, reference, parasail_so_path, threads):
     '''
     This is a function to update inDF with ORF annotations for each input transcript (where applicable)
     '''
@@ -552,19 +583,47 @@ def predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome, aligner):
     appendDF = pd.DataFrame(columns=list(range(9)))
 
     appendItems = []
-    for idx, transcript in txDF.iterrows():
-        coordOffsets = computeCoordOffsets(transcript['exonCoord'], transcript['strand'])
-        # Try translating from any ATG in the transcript sequence but prioritize those that are annotated
-        anyRes = getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome, aligner, coordOffsets)
-        if anyRes is not None:
-            appendItems += injectCDS(transcript, anyRes, coordOffsets).values.tolist()
+    if threads == 1:
+        for idx, transcript in txDF.iterrows():
+            gene = transcript['geneID']
+            geneChr = (gene, transcript['chrom'])
+            annoCodons = annoStartCodonsByGeneChr.get(geneChr, dict())
+            canonProteinSeqGene = canonProteinSeq.get(gene)
+            transcriptItems = annotateTranscript(transcript, annoCodons, canonProteinSeqGene, genome, aligner)
+            appendItems.extend(transcriptItems)
+            # Send update message for every 10 entries processed
+            if (idx + 1) % 10 == 0:
+                outlog('Finished detecting ORFs for ' + str(idx + 1) + ' transcripts...')
+    else:
+        max_workers = min(threads, len(txDF))
+        mp_context = get_context('spawn')
+        with ProcessPoolExecutor(max_workers=max_workers,
+                                 mp_context=mp_context,
+                                 initializer=initWorker,
+                                 initargs=(reference, parasail_so_path)) as executor:
+            futures = list()
+            for idx, transcript in txDF.iterrows():
+                gene = transcript['geneID']
+                geneChr = (gene, transcript['chrom'])
+                annoCodons = annoStartCodonsByGeneChr.get(geneChr, dict())
+                canonProteinSeqGene = canonProteinSeq.get(gene)
+                future = executor.submit(annotateTranscriptWorker, transcript,
+                                         annoCodons, canonProteinSeqGene)
+                futures.append(future)
 
-        # Send update message for every 10 entries processed
-        if (idx + 1) % 10 == 0:
-            outlog('Finished detecting ORFs for ' + str(idx + 1) + ' transcripts...')
-    
-    # Merge outDF with appendItems; then sort rows of outDF by genomic coordinates
-    outDF = pd.concat([outDF, pd.DataFrame(appendItems)]).sort_values(by = [0, 3, 4]).reset_index(drop = True)
+            completedIter = as_completed(futures)
+            futures = list()
+            for idx, future in enumerate(completedIter):
+                transcriptItems = future.result()
+                appendItems.extend(transcriptItems)
+                if (idx + 1) % 10 == 0:
+                    outlog('Finished detecting ORFs for ' + str(idx + 1) + ' transcripts...')
+
+    # Merge outDF with appendItems; then sort rows of outDF by genomic coordinates:
+    # (chr, start, end) = (0,3,4)
+    # Include the remaining columns to get a deterministic sort: 1,2,5,6,7,8
+    sortColumns = [0, 3, 4, 1, 2, 5, 6, 7, 8]
+    outDF = pd.concat([outDF, pd.DataFrame(appendItems)]).sort_values(by=sortColumns).reset_index(drop = True)
 
     return outDF
 
@@ -583,11 +642,14 @@ def main():
         help = 'path to output GTF')
     parser.add_argument('-p', metavar = '/path/to/libparasail.so',
         help = 'path to the parasail library')
+    parser.add_argument('-t', metavar = 'INT', type = int, default = 1,
+        help = 'number of parallel worker processes to use (default: 1)')
 
     # Parse command-line arguments
     args = parser.parse_args()
     infile, anno, reference, outfile = args.i, args.a, args.f, args.o
     parasail_so_path = args.p
+    threads = args.t
 
     aligner = Aligner(parasail_so_path)
 
@@ -600,14 +662,14 @@ def main():
     genome = pysam.FastaFile(reference)
 
     # Extract genomic start coordinates of annotated start codons in annoDF
-    annoStartCodon = getAnnoStartCodon(annoDF)
+    annoStartCodonsByGeneChr = getAnnoStartCodon(annoDF)
 
     # Extract canonical protein sequences for all protein-coding genes in annoDF
     canonProteinSeq = getCanonProteinSeq(annoDF, genome)
 
     # Predict open reading frames for each transcript in inDF
     outlog('Annotating ORFs for input transcripts...')
-    orfDF = predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome, aligner)
+    orfDF = predictORF(inDF, annoStartCodonsByGeneChr, canonProteinSeq, genome, aligner, reference, parasail_so_path, threads)
 
     # Write orfDF to outfile
     outlog('Writing updated transcript annotations to output file...')
