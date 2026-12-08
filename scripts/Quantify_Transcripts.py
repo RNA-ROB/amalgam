@@ -67,11 +67,25 @@ def PerfectSublist(list1, list2):
     '''
     This is a function that checks if list1 is a perfect sublist of list2
     '''
-    if len(list1) <= len(list2):
-        for i in range(len(list2) - len(list1) + 1):
-            if list2[i:(i+len(list1))] == list1:
-                return True
-    
+    if len(list1) > len(list2):
+        return False
+
+    extraLen = len(list2) - len(list1)
+    offset = 0
+    while offset <= extraLen:
+        i = offset
+        offset += 1
+        anyDiff = False
+        for from1 in list1:
+            from2 = list2[i]
+            i += 1
+            if from1 != from2:
+                anyDiff = True
+                break
+
+        if not anyDiff:
+            return True
+
     return False
 
 # =====================================================================================================================
