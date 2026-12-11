@@ -19,6 +19,7 @@ AMALGAM (Assembly and Merging Algorithm for Long-read Gene Annotation Modeling) 
   * [pysam](https://pysam.readthedocs.io/en/latest/api.html) (v0.23.0 or above)
   * [pytabix](https://pypi.org/project/pytabix/) (v0.1 or above)
 * [StringTie](https://github.com/gpertea/stringtie) (v3.0.0 or above)
+* [Parasail](https://github.com/jeffdaily/parasail) (optional, v2.6.2)
 
 A conda environment can be created with the necessary dependencies:
 ```
@@ -37,7 +38,7 @@ AMALGAM assumes that you have already aligned long-read RNA-seq reads to the GRC
 [/path/to/stringtie] -o [/path/to/stringtie/output/GTF] -p [number of threads] [/path/to/input/BAM/file]
 ```
 
-The `stringtie` command with one thread is expected to use about 0.5GB of memory and take about 15 minutes (based on a 47GB BAM file with 55 million reads).
+The `stringtie` command with one thread is expected to use about 0.5GB of memory and take about 15 minutes (based on a 34GB BAM file with 30 million reads).
 
 **Step 2:** Use GffCompare (v0.12.6) to combine the output GTF file(s) from StringTie with existing GENCODE comprehensive annotations
 
@@ -68,7 +69,8 @@ When these files are not provided, transcript end refinement relies on GENCODE b
 python [/path/to/Build_Transcriptome.py] -i [/path/to/gffcompare/output/prefix] \
     -g [/path/to/gencode/GTF] \
     -f [/path/to/reference/genome/FASTA] \
-    -o [/path/to/output.transcripts.gtf]
+    -o [/path/to/output.transcripts.gtf] \
+    -t [number of threads]
 
 # Optional arguments:
     -x [/path/to/human.refTSS_v4.1.hg38.bed.gz] \
@@ -80,7 +82,7 @@ python [/path/to/Build_Transcriptome.py] -i [/path/to/gffcompare/output/prefix] 
 
 By default, merging with reference annotations, splice junction filtering, and novel transcript recovery are enabled. The `-x` and `-y` arguments are independent and can be supplied individually or together.
 
-The `Build_Transcriptome.py` command is expected to use about 4.5GB of memory and take about 20 minutes.
+The `Build_Transcriptome.py` command is expected to use about 6GB of memory and take about 6 minutes with 4 threads.
 
 **Step 4 (OPTIONAL):** Use `Annotate_ORF.py` to annotate open-reading frames for each transcript in the GTF file produced by `Build_Transcriptome.py`. This script can also be found in the `scripts` folder.
 
@@ -88,14 +90,20 @@ The `Build_Transcriptome.py` command is expected to use about 4.5GB of memory an
 python [/path/to/Annotate_ORF.py] -i [/path/to/output.transcripts.gtf] \
     -a [/path/to/gencode/GTF] \
     -f [/path/to/reference/genome/FASTA] \
-    -o [/path/to/output.transcripts.updated.gtf]
+    -o [/path/to/output.transcripts.updated.gtf] \
+    -t [number of threads]
+
+# Optional argument:
+    -p [/path/to/libparasail.so]
 
 # Compress and index the updated GTF file produced by Annotate_ORF.py
 sort -k1,1V -k4,4g -k5,5g [/path/to/output.transcripts.updated.gtf] | bgzip > [/path/to/output.transcripts.updated.gtf.gz]
 tabix -p gff [/path/to/output.transcripts.updated.gtf.gz]
 ```
 
-The `Annotate_ORF.py` command is expected to use about 8GB of memory and take about 5 hours.
+The `Annotate_ORF.py` command is expected to use about 36GB of memory and take about 25 minutes with 8 threads using libparasail.so. Without parasail it's expected to take about 50 minutes.
+
+Creating the sorted, compressed, and indexed file is expected to use about 2GB and take about 15 minutes.
 
 **Note:** If you want to skip this step and go straight to transcript quantification, you can compress/index the GTF file produced by `Build_Transcriptome.py` as follows:
 
@@ -113,7 +121,7 @@ python [/path/to/Quantify_Transcripts.py] -i [/path/to/input/BAM/file] \
     -o [/path/to/transcript/counts/file]
 ```
 
-The `Quantify_Transcripts.py` command is expected to use about 3.5GB of memory and take about 16 hours with a single thread.
+The `Quantify_Transcripts.py` command is expected to use about 4GB of memory and take about 30 minutes with 8 threads.
 
 **Step 6 (OPTIONAL):** Use `Filter_Detected_Transcripts.py` to filter the set of transcripts in `/path/to/output.transcripts.updated.gtf.gz` for those detected in at least one of your input samples. This script is found in the `scripts` folder. 
 
@@ -126,4 +134,4 @@ python [/path/to/Filter_Detected_Transcripts.py] -i [/path/to/input/GTF/file] \
   -o [/path/to/output/GTF/file]
 ```
 
-The `Filter_Detected_Transcripts.py` command is expected to use about 2GB of memory and take about 2 minutes
+The `Filter_Detected_Transcripts.py` command is expected to use about 3GB of memory and take about 2 minutes.
