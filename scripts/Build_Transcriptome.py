@@ -28,12 +28,23 @@ Note: This script is intended for analyzing human transcriptomes!
 # =====================================================================================================================
 
 # Load required packages
-from collections import Counter
 from datetime import datetime
 import argparse, csv
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from multiprocessing import get_context
+
 import networkx as nx
 import pandas as pd
 import pysam, tabix
+
+workerGenomeFasta = None
+workerReftssbed = None
+workerPolyabed = None
+def initWorker(genome, reftss, refine_tss, polyasite, refine_polya):
+    global workerGenomeFasta, workerReftssbed, workerPolyabed
+    workerGenomeFasta = pysam.FastaFile(genome)
+    workerReftssbed = tabix.open(reftss) if refine_tss else None
+    workerPolyabed = tabix.open(polyasite) if refine_polya else None
 
 # =====================================================================================================================
 #                                                   HELPER FUNCTIONS
@@ -61,12 +72,31 @@ def PerfectSublist(list1, list2):
     '''
     This is a function that checks if list1 is a perfect sublist of list2
     '''
-    if len(list1) <= len(list2):
-        for i in range(len(list2) - len(list1) + 1):
-            if list2[i:(i+len(list1))] == list1:
-                return True
-    
+    if len(list1) > len(list2):
+        return False
+
+    extraLen = len(list2) - len(list1)
+    offset = 0
+    while offset <= extraLen:
+        i = offset
+        offset += 1
+        anyDiff = False
+        for from1 in list1:
+            from2 = list2[i]
+            i += 1
+            if from1 != from2:
+                anyDiff = True
+                break
+
+        if not anyDiff:
+            return True
+
     return False
+
+# pandas 2.3.3 gave a warning when using: series.map(mapping).fillna(default)
+# MapWithDefault avoids the warning
+def MapWithDefault(series, mapping, default):
+    return series.map(lambda x: mapping.get(x, default))
 
 # =====================================================================================================================
 #                                                    MAIN FUNCTIONS
@@ -258,6 +288,26 @@ def RemoveSubsetTranscripts(updated_group):
     
     return updated_group[~updated_group['transcript_id'].isin(blacklist)]
 
+def AssignGene(candidate_genes, num_anno_sites):
+    prev_gene = None
+    count = 0
+    sorted_matches = sorted(candidate_genes)
+    for gene in sorted_matches:
+        if gene == prev_gene:
+            count += 1
+            continue
+
+        if (prev_gene is not None) and (count == num_anno_sites):
+            return prev_gene
+
+        prev_gene = gene
+        count = 1
+
+    if (prev_gene is not None) and (count == num_anno_sites):
+        return prev_gene
+
+    return '.'
+
 def FilterTranscripts(group, genomeFasta, reftssbed, polyabed, filter_junctions = True, recover_transcripts = True):
     '''
     This is a function that filters group for high-confidence transcripts
@@ -349,7 +399,8 @@ def FilterTranscripts(group, genomeFasta, reftssbed, polyabed, filter_junctions 
                 bad_introns.append([])
 
             # Determine optimal gene assignment for transcript
-            gene_assignment.append(next(iter([k for k, v in dict(Counter(candidate_genes)).items() if v == num_anno_sites]), '.'))
+            assigned_gene = AssignGene(candidate_genes, num_anno_sites)
+            gene_assignment.append(assigned_gene)
 
     updated_group['bad_introns'], updated_group['gene_assignment'] = bad_introns, gene_assignment
 
@@ -434,6 +485,18 @@ def FilterTranscripts(group, genomeFasta, reftssbed, polyabed, filter_junctions 
 
     return outlines
 
+def FilterTranscriptsWorker(geneID, group, filter_junctions, recover_transcripts):
+    if not any(group['gencode_basic'].values):
+        return None
+
+    lines = FilterTranscripts(group, workerGenomeFasta, workerReftssbed, workerPolyabed,
+                              filter_junctions=filter_junctions,
+                              recover_transcripts=recover_transcripts)
+    return {
+        'geneID': geneID,
+        'lines': lines,
+    }
+
 def main():
     message = 'Constructs a high-confidence transcriptome from a merged collection of putative transcripts' 
     parser = argparse.ArgumentParser(description = message)
@@ -459,10 +522,13 @@ def main():
         help = 'disable filtering of splice junctions')
     parser.add_argument('--disable_transcript_recovery', action = 'store_true',
         help = 'disable recovery of novel transcript isoforms')
+    parser.add_argument('-t', metavar = 'INT', type = int, default = 1,
+        help = 'number of parallel worker processes to use (default: 1)')
     
     # Parse command-line arguments
     args = parser.parse_args()
     inprefix, gencode, genome, reftss, polyasite, outfile = args.i, args.g, args.f, args.x, args.y, args.o
+    threads = args.t
 
     # Determine which optional procedures to perform
     refine_tss = args.x is not None
@@ -498,9 +564,9 @@ def main():
     inDF = inDF.groupby(['gene_id', 'transcript_id', 0, 6])[[3, 4]].agg(lambda x: sorted(list(x))).reset_index()
     inDF['transcript_chain'] = inDF.agg(lambda x: [site for item in zip(x[3], x[4]) for site in item], axis = 1) 
     inDF = inDF.drop([3, 4], axis = 1)
-    inDF['gencode_id'] = inDF['transcript_id'].map(trackDict).fillna('.')
-    inDF['gencode_canonical'] = inDF['gencode_id'].map(canonicalTx).fillna(False)
-    inDF['gencode_basic'] = inDF['gencode_id'].map(basicTx).fillna(False)
+    inDF['gencode_id'] = MapWithDefault(inDF['transcript_id'], trackDict, '.')
+    inDF['gencode_canonical'] = MapWithDefault(inDF['gencode_id'], canonicalTx, False)
+    inDF['gencode_basic'] = MapWithDefault(inDF['gencode_id'], basicTx, False)
 
     if not merge_reference:
         # Remove transcripts from inDF that weren't actually discovered
@@ -514,17 +580,52 @@ def main():
 
     # Iterate over rows of inDF
     groupDF, ctr, output = inDF.groupby('gene_id'), 0, []
-    for gene_id, group in groupDF:
-        ctr += 1
+    if threads == 1:
+        for gene_id, group in groupDF:
+            ctr += 1
 
-        # Confirm that there exists at least one basic transcript in the group
-        if any(group['gencode_basic'].values):
-            # Filter group for high-confidence transcripts
-            output += FilterTranscripts(group, genomeFasta, reftssbed, polyabed, 
-                filter_junctions = filter_junctions, recover_transcripts = recover_transcripts)
-        
-        if ctr % 10 == 0:
-            outlog('Done processing ' + str(ctr) + ' transcript bundles...')
+            # Confirm that there exists at least one basic transcript in the group
+            if any(group['gencode_basic'].values):
+                # Filter group for high-confidence transcripts
+                output += FilterTranscripts(group, genomeFasta, reftssbed, polyabed,
+                    filter_junctions = filter_junctions, recover_transcripts = recover_transcripts)
+
+            if ctr % 10 == 0:
+                outlog('Done processing ' + str(ctr) + ' transcript bundles...')
+    else:
+        max_workers = min(threads, len(groupDF))
+        mp_context = get_context('spawn')
+        geneOrder = list()
+        linesByGene = dict()
+        with ProcessPoolExecutor(
+                max_workers=max_workers,
+                mp_context=mp_context,
+                initializer=initWorker,
+                initargs=(genome, reftss, refine_tss, polyasite, refine_polya)) as executor:
+            futures = list()
+            for gene_id, group in groupDF:
+                geneOrder.append(gene_id)
+                future = executor.submit(FilterTranscriptsWorker, gene_id, group,
+                                         filter_junctions, recover_transcripts)
+                futures.append(future)
+
+            completedIter = as_completed(futures)
+            futures = list()
+            for future in completedIter:
+                ctr += 1
+                if ctr % 10 == 0:
+                    outlog('Done processing ' + str(ctr) + ' transcript bundles...')
+
+                geneResult = future.result()
+                if geneResult:
+                    geneID = geneResult['geneID']
+                    geneLines = geneResult['lines']
+                    linesByGene[geneID] = geneLines
+
+        for geneID in geneOrder:
+            geneLines = linesByGene.get(geneID)
+            if geneLines:
+                output.extend(geneLines)
     
     # Save output to outfile
     pd.DataFrame(output).to_csv(outfile, sep = '\t', index = False, header = False, quoting = csv.QUOTE_NONE)

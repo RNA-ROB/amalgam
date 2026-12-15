@@ -25,9 +25,14 @@ We will use the following approach to identify open reading frames (at least 30 
 # =====================================================================================================================
 
 # Load required packages
-import argparse, re, csv
-from Bio import Align
+import argparse, csv
+import bisect
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import ctypes
 from datetime import datetime
+from multiprocessing import get_context
+
+from Bio import Align
 import numpy as np
 import pandas as pd
 import pysam
@@ -50,16 +55,87 @@ translateDict = {'TTT': 'F', 'TTC': 'F', 'TTA': 'L', 'TTG': 'L', 'TCT': 'S', 'TC
     'GCC': 'A', 'GCA': 'A', 'GCG': 'A', 'GAT': 'D', 'GAC': 'D', 'GAA': 'E', 'GAG': 'E', 'GGT': 'G', 'GGC': 'G',
     'GGA': 'G', 'GGG': 'G'}
 
-# Initialize a PairwiseAligner (following what BLASTP uses)
-aligner = Align.PairwiseAligner()
-aligner.substitution_matrix = Align.substitution_matrices.load('BLOSUM62')
-aligner.open_gap_score = -11
-aligner.extend_gap_score = -1
-aligner.mode = 'local'
+workerGenome = None
+workerAligner = None
+def initWorker(reference, parasail_so_path):
+    global workerGenome, workerAligner
+    workerGenome = pysam.FastaFile(reference)
+    workerAligner = Aligner(parasail_so_path)
 
 # =====================================================================================================================
 #                                                   HELPER FUNCTIONS
 # =====================================================================================================================
+
+
+class Aligner:
+    def __init__(self, parasail_so_path):
+        self.parasail_so_path = parasail_so_path
+        self.parasail = None
+        self.parasail_matrix = None
+        self.parasail_gap_open = 11
+        self.parasail_gap_extend = 1
+        self.bio_aligner = None
+
+        parasail_ok = self.initializeParasail()
+        if parasail_ok:
+            self.getMatchCount = self.getMatchCountParasail
+        else:
+            self.initializeBio()
+            self.getMatchCount = self.getMatchCountBio
+
+    def initializeBio(self):
+        # Initialize a PairwiseAligner (following what BLASTP uses)
+        aligner = Align.PairwiseAligner()
+        aligner.substitution_matrix = Align.substitution_matrices.load('BLOSUM62')
+        aligner.open_gap_score = -11
+        aligner.extend_gap_score = -1
+        aligner.mode = 'local'
+        self.bio_aligner = aligner
+
+    # In Biopython v1.78, the alignment string format had no column limit.
+    # Biopython v1.80 changed the format to split long strings over more lines.
+    # In later versions (v1.81?) .counts().identities can be used instead of parsing the string.
+    def getMatchCountBio(self, seq_a, seq_b):
+        results = self.bio_aligner.align(seq_a, seq_b)
+        alignment = results[0]
+        return format(alignment).count('|')
+
+    def initializeParasail(self):
+        if not self.parasail_so_path:
+            return False
+
+        try:
+            parasail = ctypes.cdll.LoadLibrary(self.parasail_so_path)
+        except OSError:
+            return False
+
+        parasail.parasail_matrix_lookup.argtypes = [ctypes.c_char_p]
+        parasail.parasail_matrix_lookup.restype = ctypes.c_void_p
+
+        parasail.parasail_sw_stats_striped_32.argtypes = [
+            ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        parasail.parasail_sw_stats_striped_32.restype = ctypes.c_void_p
+
+        parasail.parasail_result_get_matches.argtypes = [ctypes.c_void_p]
+        parasail.parasail_result_get_matches.restype = ctypes.c_int
+
+        matrix = parasail.parasail_matrix_lookup(b'blosum62')
+
+        self.parasail = parasail
+        self.parasail_matrix = matrix
+        return True
+
+    def getMatchCountParasail(self, seq_a, seq_b):
+        bytes_a = seq_a.encode()
+        bytes_b = seq_b.encode()
+        result = self.parasail.parasail_sw_stats_striped_32(
+            bytes_a, len(bytes_a), bytes_b, len(bytes_b),
+            self.parasail_gap_open, self.parasail_gap_extend,
+            self.parasail_matrix)
+        matches = self.parasail.parasail_result_get_matches(result)
+        return matches
+
 
 def outlog(myString):
     '''
@@ -79,71 +155,89 @@ def clipseq(seq, n):
     '''
     return seq[0:n*int(len(seq)/n)]
 
-def genome2TxCoord(inputCoord, exonCoord, strand):
+def findIndexOfSmallestGreaterThan(x, array, key=None):
+    i = bisect.bisect(array, x, key=key)
+    if i == len(array):
+        # no array[i] >= x
+        return None
+
+    return i
+
+def computeCoordOffsets(exonCoord, strand):
+    from_genome = list()
+    from_transcript = list()
+    intron_total = 0
+    exon_total = 0
+    prev_end = None
+    initial_offset = exonCoord[0][0]
+    for start, end in exonCoord:
+        exon_len = (end - start) + 1
+        exon_total += exon_len
+        if prev_end is not None:
+            intron_len = (start - prev_end) - 1
+            intron_total += intron_len
+
+        transcript_offset = initial_offset + intron_total
+        from_transcript.append((exon_total, transcript_offset))
+        from_genome.append((start, transcript_offset))
+        from_genome.append((end + 1, transcript_offset))
+
+        prev_end = end
+
+    is_other_strand = strand != '+'
+    max_transcript_i = exon_total - 1
+    return {
+        'from_genome': from_genome,
+        'from_transcript': from_transcript,
+        'is_other_strand': is_other_strand,
+        'max_transcript_i': max_transcript_i,
+    }
+
+def genome2TxCoord(inputCoord, coordOffsets):
     '''
     This is a function that will convert input genome-level coordinates to transcript-level coordinates
     relative to exonCoord (returns -1 if inputCoord does not overlap transcript)
     '''
-    # Locate which exon harbors the input coordinate
-    inputIdx = next((i for i, v in enumerate(exonCoord) if v[0] <= inputCoord and v[1] >= inputCoord), None)
-
-    if inputIdx is not None:
-        if strand == '+':
-            # Compute intron lengths (with respect to transcript strand)
-            intronLenCum = np.cumsum([0] + [exonCoord[i+1][0] - exonCoord[i][1] - 1 for i in range(len(exonCoord)-1)])
-            offset = exonCoord[0][0]
-
-            # Compute transcript-level coordinates for input coordinate
-            txCoord = inputCoord - offset - intronLenCum[inputIdx]
-
-        else:
-            # Compute intron lengths (with respect to transcript strand)
-            intronLenCum = np.cumsum([0] + [exonCoord[i+1][0] - exonCoord[i][1] - 1 for i in range(len(exonCoord)-1)][::-1])[::-1]
-            offset = exonCoord[-1][1]
-
-            # Compute transcript-level coordinates for input coordinate
-            txCoord = offset - intronLenCum[inputIdx] - inputCoord
-
-        return int(txCoord)
-        
-    else:
-        # Input coordinate does not overlap transcript
+    from_genome = coordOffsets['from_genome']
+    offset_i = findIndexOfSmallestGreaterThan(inputCoord, from_genome,
+                                              key=lambda pair: pair[0])
+    if offset_i in [None, 0]:
         return -1
 
-def tx2GenomeCoord(inputCoord, exonCoord, strand):
+    exon_start_details = from_genome[offset_i - 1]
+    exon_end_details = from_genome[offset_i]
+    if exon_start_details[1] != exon_end_details[1]:
+        return -1
+
+    exon_offset = exon_start_details[1]
+    transcript_i = inputCoord - exon_offset
+    if coordOffsets['is_other_strand']:
+        max_i = coordOffsets['max_transcript_i']
+        transcript_i = max_i - transcript_i
+
+    return transcript_i
+
+def tx2GenomeCoord(inputCoord, coordOffsets):
     '''
     This is a function that will convert input transcript-level coordinates to genome-level coordinates
     relative to exonCoord
     '''
-    if strand == '+':
-        # Compute intron lengths (with respect to transcript strand)
-        intronLenCum = np.cumsum([0] + [exonCoord[i+1][0] - exonCoord[i][1] - 1 for i in range(len(exonCoord)-1)])
-        offset = exonCoord[0][0]
+    max_i = coordOffsets['max_transcript_i']
+    if not (0 <= inputCoord <= max_i):
+        raise ValueError('{} outside [0, {}]: {}'.format(inputCoord, max_i, coordOffsets))
 
-        # Compute transcript-level coordinates for exons 
-        adjExonCoord = [(exonCoord[i][0] - offset - intronLenCum[i], exonCoord[i][1] - offset - intronLenCum[i]) for i in range(len(exonCoord))]
+    from_transcript = coordOffsets['from_transcript']
+    if coordOffsets['is_other_strand']:
+        inputCoord = max_i - inputCoord
 
-        # Locate which exon harbors the input transcript-level coordinate
-        inputIdx = next(i for i, v in enumerate(adjExonCoord) if v[0] <= inputCoord and v[1] >= inputCoord)
+    offset_i = findIndexOfSmallestGreaterThan(inputCoord, from_transcript,
+                                              key=lambda pair: pair[0])
+    if offset_i is None:
+        raise Exception('Could not determine genome coordinate: {}, {}'
+                        .format(inputCoord, coordOffsets))
 
-        # Compute genome-level coordinates for input coordinate
-        genCoord = inputCoord + offset + intronLenCum[inputIdx]
-
-    else:
-        # Compute intron lengths (with respect to transcript strand)
-        intronLenCum = np.cumsum([0] + [exonCoord[i+1][0] - exonCoord[i][1] - 1 for i in range(len(exonCoord)-1)][::-1])[::-1]
-        offset = exonCoord[-1][1]
-
-        # Compute transcript-level coordinates for exons 
-        adjExonCoord = [(offset - exonCoord[i][0] - intronLenCum[i], offset - exonCoord[i][1] - intronLenCum[i]) for i in range(len(exonCoord))]
-
-        # Locate which exon harbors the input transcript-level coordinate
-        inputIdx = next(i for i, v in enumerate(adjExonCoord) if v[1] <= inputCoord and v[0] >= inputCoord)
-
-        # Compute genome-level coordinates for input coordinate
-        genCoord = offset - intronLenCum[inputIdx] - inputCoord
-    
-    return int(genCoord)
+    offset = from_transcript[offset_i][1]
+    return inputCoord + offset
 
 # =====================================================================================================================
 #                                                    MAIN FUNCTIONS
@@ -170,8 +264,17 @@ def getAnnoStartCodon(annoDF):
     # Identify the genomic start coordinate of each start codon with respect to transcript strand
     annoStartCodon['startCoord'] = annoStartCodon.apply(lambda x: x['startCodonStart'] if x['strand'] == '+' else x['startCodonEnd'], axis = 1)
     annoStartCodon = annoStartCodon.groupby(['geneID', 'chrom', 'startCoord'])['basic'].agg(any).reset_index()
-   
-    return dict(zip(annoStartCodon['geneID'] + '_' + annoStartCodon['chrom'] + '_' + annoStartCodon['startCoord'].astype(str), annoStartCodon['basic']))
+
+    annoStartCodonsByGeneChr = dict()
+    for row in annoStartCodon.itertuples():
+        key = (row.geneID, row.chrom)
+        byStart = annoStartCodonsByGeneChr.get(key)
+        if not byStart:
+            annoStartCodonsByGeneChr[key] = {row.startCoord: row.basic}
+        else:
+            byStart[row.startCoord] = row.basic
+
+    return annoStartCodonsByGeneChr
 
 def getCanonProteinSeq(annoDF, genome):
     '''
@@ -191,7 +294,7 @@ def getCanonProteinSeq(annoDF, genome):
     cdsCanon['protein_seq'] = cdsCanon.apply(lambda x: getProteinSeq(x, genome), axis = 1)
     return dict(zip(cdsCanon['geneID'], cdsCanon['protein_seq']))
 
-def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
+def getLongestORF(transcript, annoCodons, canonProteinSeqGene, genome, aligner, coordOffsets):
     '''
     This is a function that will retrieve the longest open reading frame for a given transcript
     starting from any ATG in the transcript sequence (with priority placed on annotated start codons)
@@ -212,8 +315,7 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
         myIdx = [(i, l) for i, l in enumerate(frameSeq) if l in {'M', '*'}]
 
         # Flag which M's in myIdx are annotated or not
-        myIdx = [(tup[0], tup[1], transcript['geneID'] + '_' + transcript['chrom'] + '_' + str(tx2GenomeCoord(tup[0]*3 + shift, transcript['exonCoord'], transcript['strand'])) 
-            in annoStartCodon) if tup[1] == 'M' else (tup[0], tup[1], False) for tup in myIdx]
+        myIdx = [(tup[0], tup[1], tx2GenomeCoord(tup[0]*3 + shift, coordOffsets) in annoCodons) if tup[1] == 'M' else (tup[0], tup[1], False) for tup in myIdx]
         myIdxAnno = [tup for tup in myIdx if (tup[2] == True) or (tup[1] == '*')]
         myIdxOther = [tup for tup in myIdx if tup[2] == False]
 
@@ -229,13 +331,13 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
                 currSeg.append(tup[0])
 
                 # Transform items in currSeg into genome coordinates
-                transSeg = [tx2GenomeCoord(item*3 + shift, transcript['exonCoord'], transcript['strand']) for item in currSeg]
+                transSeg = [tx2GenomeCoord(item*3 + shift, coordOffsets) for item in currSeg]
                 segments.append(transSeg + [currSeg[1] - currSeg[0], True, frameSeq[currSeg[0]:currSeg[1]]])
                 currSeg, findM = [], True
 
         # If currSeg is non-empty, then our transcript does not harbor a putative stop codon
         if len(currSeg) == 1:
-            transSeg = [tx2GenomeCoord(currSeg[0]*3 + shift, transcript['exonCoord'], transcript['strand']), 'NA']
+            transSeg = [tx2GenomeCoord(currSeg[0]*3 + shift, coordOffsets), 'NA']
             segments.append(transSeg + [len(frameSeq)-currSeg[0]+1, True, frameSeq[currSeg[0]:]])
 
         # Add segments to candidates
@@ -252,13 +354,13 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
                 # Segment is now completed
                 currSeg.append(tup[0])
                 # Transform items in currSeg into genome coordinates
-                transSeg = [tx2GenomeCoord(item*3 + shift, transcript['exonCoord'], transcript['strand']) for item in currSeg]
+                transSeg = [tx2GenomeCoord(item*3 + shift, coordOffsets) for item in currSeg]
                 segments.append(transSeg + [currSeg[1] - currSeg[0], False, frameSeq[currSeg[0]:currSeg[1]]])
                 currSeg, findM = [], True
 
         # If currSeg is non-empty, then our transcript does not harbor a putative stop codon
         if len(currSeg) == 1:
-            transSeg = [tx2GenomeCoord(currSeg[0]*3 + shift, transcript['exonCoord'], transcript['strand']), 'NA']
+            transSeg = [tx2GenomeCoord(currSeg[0]*3 + shift, coordOffsets), 'NA']
             segments.append(transSeg + [len(frameSeq)-currSeg[0]+1, False, frameSeq[currSeg[0]:]])
 
         # Add segments to candidates
@@ -267,18 +369,17 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
     # Transform candidates into a dataframe and filter for ORFs that are at least 30 amino acids long
     currDF = pd.DataFrame(candidates, columns=[0, 1, 2, 3, 4])
     currDF = currDF[currDF[2] >= 30]
-
     if currDF.shape[0] > 0:
         # Compute percentage identity between ORFs in currDF and the canonical ORF and flag ORFs with at least 60% identity
-        if transcript['geneID'] in canonProteinSeq:
-            currDF[5] = currDF.apply(lambda x: format(aligner.align(canonProteinSeq[transcript['geneID']], x[4])[0]).split('\n')[1].count('|')/len(x[4]) >= 0.6, axis = 1)
+        if canonProteinSeqGene:
+            currDF[5] = currDF.apply(lambda x: aligner.getMatchCount(canonProteinSeqGene, x[4])/len(x[4]) >= 0.6, axis = 1)
         else:
             currDF[5] = False
         
         if any(currDF[3]):
             # Add sixth column indicating whether the start codon is derived from a basic transcript
             currDF = currDF[currDF[3]].copy()
-            currDF[6] = [annoStartCodon[item] for item in transcript['geneID'] + '_' + transcript['chrom'] + '_' + currDF[0].astype(str)]
+            currDF[6] = [annoCodons[item] for item in currDF[0]]
             return tuple(currDF.sort_values(by = [6, 2], ascending = False).iloc[0, 0:2])
         else:
             if any(currDF[5]):
@@ -288,7 +389,7 @@ def getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome):
     else:
         return None
 
-def injectCDS(transcript, breakpoints):
+def injectCDS(transcript, breakpoints, coordOffsets):
     '''
     This is a function to update transcript annotations to include CDS features
     '''
@@ -317,7 +418,7 @@ def injectCDS(transcript, breakpoints):
 
     # Assemble start codon annotations
     startCodonSeries = myDF.iloc[cdsStartIdx].copy()
-    startCodonEndCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[0], transcript['exonCoord'], transcript['strand']) + 2, transcript['exonCoord'], transcript['strand'])
+    startCodonEndCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[0], coordOffsets) + 2, coordOffsets)
     if abs(startCodonEndCoord - breakpoints[0]) == 2:
         startCodonSeries['exonCoord'] = (breakpoints[0], startCodonEndCoord) if transcript['strand'] == '+' else (startCodonEndCoord, breakpoints[0])
         startCodonDF = startCodonSeries.to_frame().T
@@ -325,7 +426,7 @@ def injectCDS(transcript, breakpoints):
     else:
         # Start codon is separated by a splice junction
         startCodonSeries1, startCodonSeries2 = startCodonSeries.copy(), startCodonSeries.copy()
-        startCodonMidCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[0], transcript['exonCoord'], transcript['strand']) + 1, transcript['exonCoord'], transcript['strand'])
+        startCodonMidCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[0], coordOffsets) + 1, coordOffsets)
         if abs(startCodonMidCoord - breakpoints[0]) == 1:
             startCodonSeries1['exonCoord'] = (breakpoints[0], startCodonMidCoord) if transcript['strand'] == '+' else (startCodonMidCoord, breakpoints[0])
             startCodonSeries2['exonCoord'] = (startCodonEndCoord, startCodonEndCoord)
@@ -375,7 +476,7 @@ def injectCDS(transcript, breakpoints):
     # Assemble stop codon annotations
     if cdsEndIdx is not None:
         stopCodonSeries = myDF.iloc[cdsEndIdx].copy()
-        stopCodonEndCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[1], transcript['exonCoord'], transcript['strand']) + 2, transcript['exonCoord'], transcript['strand'])
+        stopCodonEndCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[1], coordOffsets) + 2, coordOffsets)
         if abs(stopCodonEndCoord - breakpoints[1]) == 2:
             stopCodonSeries['exonCoord'] = (breakpoints[1], stopCodonEndCoord) if transcript['strand'] == '+' else (stopCodonEndCoord, breakpoints[1])
             stopCodonDF = stopCodonSeries.to_frame().T
@@ -383,7 +484,7 @@ def injectCDS(transcript, breakpoints):
         else:
             # Stop codon is separated by a splice junction
             stopCodonSeries1, stopCodonSeries2 = stopCodonSeries.copy(), stopCodonSeries.copy()
-            stopCodonMidCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[1], transcript['exonCoord'], transcript['strand']) + 1, transcript['exonCoord'], transcript['strand'])
+            stopCodonMidCoord = tx2GenomeCoord(genome2TxCoord(breakpoints[1], coordOffsets) + 1, coordOffsets)
             if abs(stopCodonMidCoord - breakpoints[1]) == 1:
                 stopCodonSeries1['exonCoord'] = (breakpoints[1], stopCodonMidCoord) if transcript['strand'] == '+' else (stopCodonMidCoord, breakpoints[1])
                 stopCodonSeries2['exonCoord'] = (stopCodonEndCoord, stopCodonEndCoord)
@@ -426,7 +527,20 @@ def injectCDS(transcript, breakpoints):
 
     return outDF
 
-def predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome):
+def annotateTranscript(transcript, annoCodons, canonProteinSeqGene, genome, aligner):
+    coordOffsets = computeCoordOffsets(transcript['exonCoord'], transcript['strand'])
+    # Try translating from any ATG in the transcript sequence but prioritize those that are annotated
+    anyRes = getLongestORF(transcript, annoCodons, canonProteinSeqGene, genome, aligner, coordOffsets)
+    if anyRes is None:
+        return list()
+
+    cdsDF = injectCDS(transcript, anyRes, coordOffsets)
+    return cdsDF.values.tolist()
+
+def annotateTranscriptWorker(transcript, annoCodons, canonProteinSeqGene):
+    return annotateTranscript(transcript, annoCodons, canonProteinSeqGene, workerGenome, workerAligner)
+
+def predictORF(inDF, annoStartCodonsByGeneChr, canonProteinSeq, genome, aligner, reference, parasail_so_path, threads):
     '''
     This is a function to update inDF with ORF annotations for each input transcript (where applicable)
     '''
@@ -469,18 +583,47 @@ def predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome):
     appendDF = pd.DataFrame(columns=list(range(9)))
 
     appendItems = []
-    for idx, transcript in txDF.iterrows():
-        # Try translating from any ATG in the transcript sequence but prioritize those that are annotated
-        anyRes = getLongestORF(transcript, annoStartCodon, canonProteinSeq, genome)
-        if anyRes is not None:
-            appendItems += injectCDS(transcript, anyRes).values.tolist()
+    if threads == 1:
+        for idx, transcript in txDF.iterrows():
+            gene = transcript['geneID']
+            geneChr = (gene, transcript['chrom'])
+            annoCodons = annoStartCodonsByGeneChr.get(geneChr, dict())
+            canonProteinSeqGene = canonProteinSeq.get(gene)
+            transcriptItems = annotateTranscript(transcript, annoCodons, canonProteinSeqGene, genome, aligner)
+            appendItems.extend(transcriptItems)
+            # Send update message for every 10 entries processed
+            if (idx + 1) % 10 == 0:
+                outlog('Finished detecting ORFs for ' + str(idx + 1) + ' transcripts...')
+    else:
+        max_workers = min(threads, len(txDF))
+        mp_context = get_context('spawn')
+        with ProcessPoolExecutor(max_workers=max_workers,
+                                 mp_context=mp_context,
+                                 initializer=initWorker,
+                                 initargs=(reference, parasail_so_path)) as executor:
+            futures = list()
+            for idx, transcript in txDF.iterrows():
+                gene = transcript['geneID']
+                geneChr = (gene, transcript['chrom'])
+                annoCodons = annoStartCodonsByGeneChr.get(geneChr, dict())
+                canonProteinSeqGene = canonProteinSeq.get(gene)
+                future = executor.submit(annotateTranscriptWorker, transcript,
+                                         annoCodons, canonProteinSeqGene)
+                futures.append(future)
 
-        # Send update message for every 10 entries processed
-        if (idx + 1) % 10 == 0:
-            outlog('Finished detecting ORFs for ' + str(idx + 1) + ' transcripts...')
-    
-    # Merge outDF with appendItems; then sort rows of outDF by genomic coordinates
-    outDF = pd.concat([outDF, pd.DataFrame(appendItems)]).sort_values(by = [0, 3, 4]).reset_index(drop = True)
+            completedIter = as_completed(futures)
+            futures = list()
+            for idx, future in enumerate(completedIter):
+                transcriptItems = future.result()
+                appendItems.extend(transcriptItems)
+                if (idx + 1) % 10 == 0:
+                    outlog('Finished detecting ORFs for ' + str(idx + 1) + ' transcripts...')
+
+    # Merge outDF with appendItems; then sort rows of outDF by genomic coordinates:
+    # (chr, start, end) = (0,3,4)
+    # Include the remaining columns to get a deterministic sort: 1,2,5,6,7,8
+    sortColumns = [0, 3, 4, 1, 2, 5, 6, 7, 8]
+    outDF = pd.concat([outDF, pd.DataFrame(appendItems)]).sort_values(by=sortColumns).reset_index(drop = True)
 
     return outDF
 
@@ -497,10 +640,18 @@ def main():
         help = 'path to FASTA file containing reference genome sequence')
     parser.add_argument('-o', metavar = '/path/to/output/GTF', required = True,
         help = 'path to output GTF')
+    parser.add_argument('-p', metavar = '/path/to/libparasail.so',
+        help = 'path to the parasail library')
+    parser.add_argument('-t', metavar = 'INT', type = int, default = 1,
+        help = 'number of parallel worker processes to use (default: 1)')
 
     # Parse command-line arguments
     args = parser.parse_args()
     infile, anno, reference, outfile = args.i, args.a, args.f, args.o
+    parasail_so_path = args.p
+    threads = args.t
+
+    aligner = Aligner(parasail_so_path)
 
     # Read in infile and anno as Pandas dataframes
     inDF = pd.read_csv(infile, sep = '\t', header = None, comment = '#')
@@ -511,14 +662,14 @@ def main():
     genome = pysam.FastaFile(reference)
 
     # Extract genomic start coordinates of annotated start codons in annoDF
-    annoStartCodon = getAnnoStartCodon(annoDF)
+    annoStartCodonsByGeneChr = getAnnoStartCodon(annoDF)
 
     # Extract canonical protein sequences for all protein-coding genes in annoDF
     canonProteinSeq = getCanonProteinSeq(annoDF, genome)
 
     # Predict open reading frames for each transcript in inDF
     outlog('Annotating ORFs for input transcripts...')
-    orfDF = predictORF(inDF, annoDF, annoStartCodon, canonProteinSeq, genome)
+    orfDF = predictORF(inDF, annoStartCodonsByGeneChr, canonProteinSeq, genome, aligner, reference, parasail_so_path, threads)
 
     # Write orfDF to outfile
     outlog('Writing updated transcript annotations to output file...')

@@ -56,7 +56,7 @@ def GetExons(read):
     '''
     This is a function that retrieves exon-level coordinates for a given read alignment
     '''
-    blocks = re.findall('(\d+)(\D+)', read.cigarstring)
+    blocks = re.findall(r'(\d+)(\D+)', read.cigarstring)
     cumlen = np.cumsum([0] + [int(item[0]) if item[1] in {'M', 'D', 'N'} else 0 for item in blocks][:-1])
     introns = sorted([(cumlen[i] + int(read.reference_start) + 1, cumlen[i+1] + int(read.reference_start)) 
         for i in range(len(blocks)) if blocks[i][1] == 'N'])
@@ -67,11 +67,25 @@ def PerfectSublist(list1, list2):
     '''
     This is a function that checks if list1 is a perfect sublist of list2
     '''
-    if len(list1) <= len(list2):
-        for i in range(len(list2) - len(list1) + 1):
-            if list2[i:(i+len(list1))] == list1:
-                return True
-    
+    if len(list1) > len(list2):
+        return False
+
+    extraLen = len(list2) - len(list1)
+    offset = 0
+    while offset <= extraLen:
+        i = offset
+        offset += 1
+        anyDiff = False
+        for from1 in list1:
+            from2 = list2[i]
+            i += 1
+            if from1 != from2:
+                anyDiff = True
+                break
+
+        if not anyDiff:
+            return True
+
     return False
 
 # =====================================================================================================================
